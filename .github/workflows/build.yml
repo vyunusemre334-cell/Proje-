@@ -1,0 +1,76 @@
+name: Derle
+on:
+  workflow_dispatch:
+  push:
+    branches: ['**']
+    paths:
+      - '*.zip'
+      - '.github/workflows/build.yml'
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: En yeni zip'i ac
+        run: |
+          ZIP=""; SON=0
+          shopt -s nullglob nocaseglob
+          for f in *.zip; do
+            T=$(git log -1 --format=%ct -- "$f")
+            if [ "${T:-0}" -gt "$SON" ]; then SON=$T; ZIP="$f"; fi
+          done
+          [ -z "$ZIP" ] && { echo "Repoda zip yok"; exit 1; }
+          echo "Derlenen zip: $ZIP"
+          mkdir work && unzip -q "./$ZIP" -d work
+          ROOT=$(find work -maxdepth 3 \( -name pom.xml -o -name settings.gradle -o -name settings.gradle.kts \) -printf '%h\n' | head -1)
+          [ -z "$ROOT" ] && { echo "pom.xml veya settings.gradle yok"; exit 1; }
+          echo "ROOT=$ROOT" >> $GITHUB_ENV
+          if [ -f "$ROOT/pom.xml" ]; then echo "TIP=maven" >> $GITHUB_ENV; else echo "TIP=gradle" >> $GITHUB_ENV; fi
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.TIP == 'maven' && '21' || '17' }}
+      - uses: gradle/actions/setup-gradle@v4
+        if: env.TIP == 'gradle'
+        with:
+          gradle-version: '8.10.2'
+      - name: Imza anahtari (hep ayni imza)
+        if: env.TIP == 'gradle'
+        run: |
+          mkdir -p ~/.android
+          if [ -f debug.keystore ]; then
+            cp debug.keystore ~/.android/debug.keystore
+          else
+            keytool -genkeypair -keystore debug.keystore -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 36500 -dname "CN=Android Debug,O=Android,C=US"
+            cp debug.keystore ~/.android/debug.keystore
+            git config user.name github-actions
+            git config user.email actions@github.com
+            git add debug.keystore
+            git commit -m "imza anahtari"
+            git push
+          fi
+      - name: Surum kodunu artir (guncelleme icin)
+        if: env.TIP == 'gradle'
+        run: |
+          VC=$((GITHUB_RUN_NUMBER+100))
+          grep -rl --include='build.gradle*' versionCode work | xargs -r sed -i -E "s/(versionCode[ =]+)[0-9]+/\1$VC/"
+      - name: Maven derle (JAR)
+        if: env.TIP == 'maven'
+        run: mvn -B package -f "$ROOT/pom.xml"
+      - name: Gradle derle (APK)
+        if: env.TIP == 'gradle'
+        run: cd "$ROOT" && gradle assembleDebug
+      - name: Ciktiyi topla
+        run: |
+          mkdir out
+          find work -path '*/build/outputs/apk/debug/*.apk' -exec cp {} out/ \;
+          find work -path '*/target/*.jar' ! -name 'original-*' ! -name '*-sources.jar' ! -name '*-javadoc.jar' -exec cp {} out/ \;
+          ls out | grep . || { echo "Cikti yok"; exit 1; }
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "b${{ github.run_number }}" out/* --title "Derleme ${{ github.run_number }}" --notes "Otomatik derleme"
